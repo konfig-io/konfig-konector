@@ -88,11 +88,18 @@ Every hand-written kind ships ALL of the following. Reference implementations:
   string status field that is set there but empty in yours, so a reconcile
   that started from a stale read cannot blank a stored identifier. To clear
   a string field on purpose, expect it to take effect on a conflict-free pass.
+- **Compare in the form the API returns.** Before deciding a resource has
+  drifted, normalize both sides the way the service stores the value: Route53
+  lower-cases names, adds the trailing dot and returns `*` as `\052`
+  (`r53helper.NormalizeName`); other services reorder lists, re-serialize
+  JSON (`sameJSON`) or expand IDs to ARNs. A comparison that can never match
+  rewrites the resource on every pass.
 - **SetupWithManager is `newKindController(mgr, &awsv1alpha1.Foo{}).Complete(r)`**
   — never `ctrl.NewControllerManagedBy(mgr).For(...)` directly. The helper
   enqueues user changes (spec, labels, annotations, deletion) immediately and
-  the operator's own status/finalizer writes through the rate limiter, so a
-  failing reconcile that rewrites its error condition backs off instead of
+  the operator's own status/finalizer writes after a per-object delay that
+  doubles from 5 ms up to the resync interval, so a reconcile that rewrites
+  its status on every pass (failing or succeeding) backs off instead of
   hot-looping against AWS. Consequences: return an explicit requeue whenever
   more work is pending (do not rely on your own status write to wake you up),
   and keep mutating AWS calls off the steady-state path (read, compare, then

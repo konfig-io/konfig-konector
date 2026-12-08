@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -142,7 +143,7 @@ func (r *IAMRoleReconciler) reconcileIAMRole(ctx context.Context, role *awsv1alp
 		role.Status.RoleID = aws.ToString(created.RoleId)
 	} else {
 		// Update trust policy if changed.
-		if aws.ToString(existing.AssumeRolePolicyDocument) != role.Spec.AssumeRolePolicyDocument {
+		if !trustPolicyMatches(aws.ToString(existing.AssumeRolePolicyDocument), role.Spec.AssumeRolePolicyDocument) {
 			if err := iamhelper.UpdateAssumeRolePolicy(ctx, r.IAMClient, role.Spec.RoleName, role.Spec.AssumeRolePolicyDocument); err != nil {
 				return fmt.Errorf("update assume role policy: %w", err)
 			}
@@ -198,4 +199,15 @@ func (r *IAMRoleReconciler) setCondition(ctx context.Context, role *awsv1alpha1.
 func (r *IAMRoleReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return newKindController(mgr, &awsv1alpha1.IAMRole{}).
 		Complete(r)
+}
+
+// trustPolicyMatches reports whether the trust policy IAM returned is the one
+// in spec. IAM returns the document URL-encoded and may re-serialize it, so
+// it is decoded and compared as JSON; comparing the raw strings never matches
+// and made every reconcile call UpdateAssumeRolePolicy.
+func trustPolicyMatches(live, desired string) bool {
+	if decoded, err := url.QueryUnescape(live); err == nil {
+		live = decoded
+	}
+	return live == desired || sameJSON(live, desired)
 }

@@ -18,6 +18,7 @@ package route53
 
 import (
 	"context"
+	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/route53"
@@ -86,13 +87,48 @@ func GetChangeStatus(ctx context.Context, client ChangeStatusAPI, changeID strin
 	return string(out.ChangeInfo.Status), nil
 }
 
+// NormalizeName returns a DNS name in the form Route53 uses to store and
+// order it, so names from a spec and names from the API can be compared:
+// lower case, fully qualified (trailing dot), with Route53's octal escapes
+// decoded. Route53 returns every character other than a-z, 0-9, hyphen,
+// underscore and dot as a backslash and three octal digits, so a wildcard
+// record "*.example.com." comes back as "\052.example.com.".
+func NormalizeName(name string) string {
+	var b strings.Builder
+	b.Grow(len(name) + 1)
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c == '\\' && i+3 < len(name) && isOctal(name[i+1]) && isOctal(name[i+2]) && isOctal(name[i+3]) {
+			if v := int(name[i+1]-'0')<<6 | int(name[i+2]-'0')<<3 | int(name[i+3]-'0'); v <= 0xff {
+				c = byte(v)
+				i += 3
+			}
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b.WriteByte(c)
+	}
+	out := b.String()
+	if !strings.HasSuffix(out, ".") {
+		out += "."
+	}
+	return out
+}
+
+func isOctal(c byte) bool { return c >= '0' && c <= '7' }
+
 // FindRecordSet searches for an existing record matching name/type/setIdentifier.
-// Returns nil if not found.
+// Returns nil if not found. Names are compared in normalized form (see
+// NormalizeName): comparing them as plain strings never matches a wildcard, a
+// name without its trailing dot or one with upper-case letters, and the
+// caller then rewrites the record on every pass.
 func FindRecordSet(
 	ctx context.Context,
 	client route53.ListResourceRecordSetsAPIClient,
 	zoneID, name, rrType, setIdentifier string,
 ) (*types.ResourceRecordSet, error) {
+	want := NormalizeName(name)
 	paginator := route53.NewListResourceRecordSetsPaginator(client, &route53.ListResourceRecordSetsInput{
 		HostedZoneId:    aws.String(zoneID),
 		StartRecordName: aws.String(name),
@@ -104,8 +140,11 @@ func FindRecordSet(
 			return nil, err
 		}
 		for _, rrs := range page.ResourceRecordSets {
-			if aws.ToString(rrs.Name) != name {
-				break
+			if NormalizeName(aws.ToString(rrs.Name)) != want {
+				// The listing starts at the wanted name and is ordered by
+				// name, so the first other name means there is no match;
+				// do not page through the rest of the zone.
+				return nil, nil
 			}
 			if string(rrs.Type) != rrType {
 				continue
