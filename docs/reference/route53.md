@@ -84,7 +84,7 @@ Creates and manages a Route53 DNS record within a hosted zone.
 |-------|------|----------|-------------|
 | `hostedZoneRef.name` | `string` | ✅ (or `id`) | Name of a `HostedZone` CR in the same namespace. |
 | `hostedZoneRef.id` | `string` | ✅ (or `name`) | Direct Route53 zone ID, bypassing CR lookup. |
-| `name` | `string` | ✅ | DNS record name. Must end with a dot (e.g. `api.myapp.example.com.`). |
+| `name` | `string` | ✅ | DNS record name, e.g. `api.myapp.example.com.`. Wildcards are written with a plain asterisk (`*.preview.example.com.`); Route53's escaped form (`\052.preview.example.com.`) is accepted too. Matching against the existing record ignores case and a missing trailing dot. |
 | `type` | `string` | ✅ | Record type. One of: `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, `CAA`, `PTR`. |
 | `ttl` | `int64` | | TTL in seconds. Required unless using `alias`. |
 | `records` | `[]string` | | Record values. Required unless using `alias`. |

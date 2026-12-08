@@ -24,6 +24,7 @@ import (
 	"math/rand"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	awsv1alpha1 "github.com/konfig-io/konfig-konector/api/v1alpha1"
@@ -178,22 +179,98 @@ func fillEmptyStrings(dst, src map[string]interface{}) bool {
 //   - changes a user makes (spec, labels, annotations, deletion) enqueue the
 //     object immediately, as before;
 //   - every other update (in practice the operator's own status and finalizer
-//     writes) enqueues it through the rate limiter. A healthy reconcile resets
-//     the limiter, so multi-step convergence that relies on the status echo
-//     still follows within milliseconds; a failing reconcile that rewrites its
-//     error condition on every attempt now backs off exponentially instead of
-//     retrying as fast as the API server can deliver its own write back.
+//     writes) enqueues it after a delay. Multi-step convergence that relies
+//     on the status echo still follows within milliseconds; a reconcile that
+//     rewrites its status on every attempt backs off instead of retrying as
+//     fast as the API server can deliver its own write back.
+//
+// The delay for those own-write events grows per object (echoBackoff): the
+// first few follow within milliseconds, but an object whose reconcile keeps
+// changing its own status, even while succeeding, is slowed down to one pass
+// per resync interval. A user change resets it.
 func newKindController(mgr ctrl.Manager, obj client.Object) *builder.Builder {
+	echo := newEchoBackoff()
 	return ctrl.NewControllerManagedBy(mgr).
-		For(obj, builder.WithPredicates(predicate.Funcs{UpdateFunc: isUserChange})).
+		For(obj, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				if !isUserChange(e) {
+					return false
+				}
+				if e.ObjectNew != nil {
+					echo.forget(client.ObjectKeyFromObject(e.ObjectNew))
+				}
+				return true
+			},
+		})).
 		Watches(obj, handler.Funcs{
 			UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.RateLimitingInterface) {
 				if e.ObjectNew == nil || isUserChange(e) {
 					return
 				}
-				q.AddRateLimited(reconcile.Request{NamespacedName: client.ObjectKeyFromObject(e.ObjectNew)})
+				key := client.ObjectKeyFromObject(e.ObjectNew)
+				q.AddAfter(reconcile.Request{NamespacedName: key}, echo.next(key))
+			},
+			DeleteFunc: func(_ context.Context, e event.DeleteEvent, _ workqueue.RateLimitingInterface) {
+				if e.Object != nil {
+					echo.forget(client.ObjectKeyFromObject(e.Object))
+				}
 			},
 		})
+}
+
+const (
+	echoBaseDelay = 5 * time.Millisecond
+	// echoMaxDelay caps the delay at the resync interval: a reconcile that
+	// rewrites its own status on every pass ends up running no more often
+	// than the periodic drift check does anyway.
+	echoMaxDelay = requeueAfter
+	// echoQuietReset must exceed echoMaxDelay, or a capped loop would look
+	// quiet and start over at the base delay.
+	echoQuietReset = 2 * requeueAfter
+)
+
+// echoBackoff hands out the delay before an object is reconciled in response
+// to the operator's own write to it. The delay doubles with each such write
+// and resets once the object has had none for echoQuietReset.
+type echoBackoff struct {
+	mu    sync.Mutex
+	now   func() time.Time
+	state map[k8stypes.NamespacedName]echoState
+}
+
+type echoState struct {
+	last  time.Time
+	count int
+}
+
+func newEchoBackoff() *echoBackoff {
+	return &echoBackoff{now: time.Now, state: map[k8stypes.NamespacedName]echoState{}}
+}
+
+func (b *echoBackoff) next(key k8stypes.NamespacedName) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	st := b.state[key]
+	if now.Sub(st.last) > echoQuietReset {
+		st.count = 0
+	}
+	delay := echoMaxDelay
+	if st.count < 20 { // 5ms << 20 is already far past the cap
+		if d := echoBaseDelay << st.count; d < echoMaxDelay {
+			delay = d
+		}
+	}
+	st.count++
+	st.last = now
+	b.state[key] = st
+	return delay
+}
+
+func (b *echoBackoff) forget(key k8stypes.NamespacedName) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.state, key)
 }
 
 // isUserChange reports whether an update touched anything other than status,

@@ -121,3 +121,48 @@ func TestSameJSON(t *testing.T) {
 		t.Error("expected unparseable input to compare unequal")
 	}
 }
+
+func TestEchoBackoff(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newEchoBackoff()
+	b.now = func() time.Time { return now }
+	key := client.ObjectKey{Namespace: "default", Name: "x"}
+
+	if d := b.next(key); d != echoBaseDelay {
+		t.Fatalf("first delay = %v, want %v", d, echoBaseDelay)
+	}
+	if d := b.next(key); d != 2*echoBaseDelay {
+		t.Fatalf("second delay = %v, want %v", d, 2*echoBaseDelay)
+	}
+
+	// A reconcile that rewrites its status on every pass: follow each delay.
+	// Within the first hour it must be down to one pass per resync interval.
+	passes := 0
+	for elapsed := time.Duration(0); elapsed < time.Hour; passes++ {
+		d := b.next(key)
+		now = now.Add(d)
+		elapsed += d
+	}
+	if passes > 35 {
+		t.Errorf("a sustained status-write loop ran %d passes in an hour, want it capped near one per %v", passes, echoMaxDelay)
+	}
+	if d := b.next(key); d != echoMaxDelay {
+		t.Errorf("sustained loop delay = %v, want the cap %v", d, echoMaxDelay)
+	}
+
+	// Another object is unaffected, a user change resets, and so does quiet.
+	if d := b.next(client.ObjectKey{Namespace: "default", Name: "y"}); d != echoBaseDelay {
+		t.Errorf("other object delay = %v, want %v", d, echoBaseDelay)
+	}
+	b.forget(key)
+	if d := b.next(key); d != echoBaseDelay {
+		t.Errorf("delay after forget = %v, want %v", d, echoBaseDelay)
+	}
+	for i := 0; i < 30; i++ {
+		b.next(key)
+	}
+	now = now.Add(echoQuietReset + time.Second)
+	if d := b.next(key); d != echoBaseDelay {
+		t.Errorf("delay after a quiet period = %v, want %v", d, echoBaseDelay)
+	}
+}

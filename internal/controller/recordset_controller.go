@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsroute53 "github.com/aws/aws-sdk-go-v2/service/route53"
@@ -162,8 +163,11 @@ func (r *RecordSetReconciler) reconcileRecordSet(ctx context.Context, rs *awsv1a
 	return r.setRSCondition(ctx, rs, awsv1alpha1.ConditionReady, metav1.ConditionTrue, awsv1alpha1.ReasonSynced, "record set reconciled")
 }
 
-// recordSetsEqual compares TTL and resource records for drift detection.
-// Alias targets and weighted/failover routing are compared by value.
+// recordSetsEqual compares TTL, resource records and the alias target for
+// drift detection. Values are compared as a set (Route53 does not promise to
+// return them in the order they were written) and the alias DNS name in
+// normalized form (Route53 returns it lower-cased with a trailing dot), so a
+// record that is already right is not rewritten on every pass.
 func recordSetsEqual(a, b *types.ResourceRecordSet) bool {
 	if aws.ToInt64(a.TTL) != aws.ToInt64(b.TTL) {
 		return false
@@ -171,8 +175,9 @@ func recordSetsEqual(a, b *types.ResourceRecordSet) bool {
 	if len(a.ResourceRecords) != len(b.ResourceRecords) {
 		return false
 	}
-	for i := range a.ResourceRecords {
-		if aws.ToString(a.ResourceRecords[i].Value) != aws.ToString(b.ResourceRecords[i].Value) {
+	av, bv := recordValues(a), recordValues(b)
+	for i := range av {
+		if av[i] != bv[i] {
 			return false
 		}
 	}
@@ -181,11 +186,20 @@ func recordSetsEqual(a, b *types.ResourceRecordSet) bool {
 		return false
 	}
 	if a.AliasTarget != nil {
-		if aws.ToString(a.AliasTarget.DNSName) != aws.ToString(b.AliasTarget.DNSName) {
+		if r53helper.NormalizeName(aws.ToString(a.AliasTarget.DNSName)) != r53helper.NormalizeName(aws.ToString(b.AliasTarget.DNSName)) {
 			return false
 		}
 	}
 	return true
+}
+
+func recordValues(rrs *types.ResourceRecordSet) []string {
+	vals := make([]string, 0, len(rrs.ResourceRecords))
+	for _, rr := range rrs.ResourceRecords {
+		vals = append(vals, aws.ToString(rr.Value))
+	}
+	sort.Strings(vals)
+	return vals
 }
 
 func (r *RecordSetReconciler) buildResourceRecordSet(rs *awsv1alpha1.RecordSet, healthCheckID string) *types.ResourceRecordSet {

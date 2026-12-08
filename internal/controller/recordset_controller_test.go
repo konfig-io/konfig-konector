@@ -319,3 +319,56 @@ func TestRecordSetDependencyNotReady(t *testing.T) {
 		t.Errorf("result = %+v, want requeueDependency %+v", res, requeueDependency)
 	}
 }
+
+// A wildcard record that already exists and matches must not be written
+// again: Route53 returns its name with the asterisk escaped as \052.
+func TestRecordSetWildcardSteadyStateNoChange(t *testing.T) {
+	rs := testRecordSet(awsv1alpha1.HostedZoneRef{ID: "Z123"})
+	rs.Spec.Name = "*.pb.example.com."
+	rs.Spec.Type = "CNAME"
+	rs.Spec.Records = []string{"nlb.example.net"}
+	k8s := newRSClient(t, rs)
+
+	api := &fakeRecordSetAPI{
+		ListResourceRecordSetsFn: func(_ context.Context, _ *awsroute53.ListResourceRecordSetsInput, _ ...func(*awsroute53.Options)) (*awsroute53.ListResourceRecordSetsOutput, error) {
+			return &awsroute53.ListResourceRecordSetsOutput{ResourceRecordSets: []types.ResourceRecordSet{{
+				Name:            aws.String(`\052.pb.example.com.`),
+				Type:            types.RRTypeCname,
+				TTL:             aws.Int64(300),
+				ResourceRecords: []types.ResourceRecord{{Value: aws.String("nlb.example.net")}},
+			}}}, nil
+		},
+		// ChangeResourceRecordSetsFn is nil: any write panics the test.
+	}
+	r := &RecordSetReconciler{Client: k8s, Scheme: rsScheme(t), Route53Client: api}
+	for i := 0; i < 3; i++ {
+		if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: k8stypes.NamespacedName{Name: "rec1", Namespace: "default"}}); err != nil {
+			t.Fatalf("reconcile %d: %v", i, err)
+		}
+	}
+}
+
+func TestRecordSetsEqualIgnoresValueOrderAndAliasNameForm(t *testing.T) {
+	vals := func(v ...string) *types.ResourceRecordSet {
+		rrs := &types.ResourceRecordSet{TTL: aws.Int64(60)}
+		for _, s := range v {
+			rrs.ResourceRecords = append(rrs.ResourceRecords, types.ResourceRecord{Value: aws.String(s)})
+		}
+		return rrs
+	}
+	if !recordSetsEqual(vals("10.0.0.2", "10.0.0.1"), vals("10.0.0.1", "10.0.0.2")) {
+		t.Error("same values in another order must be equal")
+	}
+	if recordSetsEqual(vals("10.0.0.1", "10.0.0.1"), vals("10.0.0.1", "10.0.0.2")) {
+		t.Error("different values must not be equal")
+	}
+	alias := func(n string) *types.ResourceRecordSet {
+		return &types.ResourceRecordSet{AliasTarget: &types.AliasTarget{DNSName: aws.String(n)}}
+	}
+	if !recordSetsEqual(alias("dualstack.my-alb.us-east-1.elb.amazonaws.com."), alias("dualstack.My-ALB.us-east-1.elb.amazonaws.com")) {
+		t.Error("alias DNS names differing only in case and trailing dot must be equal")
+	}
+	if recordSetsEqual(alias("a.example.com."), alias("b.example.com.")) {
+		t.Error("different alias targets must not be equal")
+	}
+}
