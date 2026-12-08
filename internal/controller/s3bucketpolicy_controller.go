@@ -107,11 +107,19 @@ func (r *S3BucketPolicyReconciler) reconcilePolicy(ctx context.Context, bp *awsv
 		return err
 	}
 
-	if _, err := r.S3Client.PutBucketPolicy(ctx, &awss3.PutBucketPolicyInput{
-		Bucket: aws.String(bucketName),
-		Policy: aws.String(bp.Spec.PolicyDocument),
-	}); err != nil {
-		return fmt.Errorf("put bucket policy: %w", err)
+	// Read before writing: only call PutBucketPolicy when the live policy
+	// differs, so the periodic resync is read-only once in sync.
+	current, err := r.S3Client.GetBucketPolicy(ctx, &awss3.GetBucketPolicyInput{Bucket: aws.String(bucketName)})
+	if err != nil && !s3helper.IsNotFound(err) {
+		return fmt.Errorf("get bucket policy: %w", err)
+	}
+	if err != nil || !sameJSON(aws.ToString(current.Policy), bp.Spec.PolicyDocument) {
+		if _, err := r.S3Client.PutBucketPolicy(ctx, &awss3.PutBucketPolicyInput{
+			Bucket: aws.String(bucketName),
+			Policy: aws.String(bp.Spec.PolicyDocument),
+		}); err != nil {
+			return fmt.Errorf("put bucket policy: %w", err)
+		}
 	}
 
 	bp.Status.ObservedGeneration = bp.Generation

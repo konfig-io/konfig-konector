@@ -184,7 +184,10 @@ func fillEmptyStrings(dst, src map[string]interface{}) bool {
 //     rewrites its status on every attempt backs off instead of retrying as
 //     fast as the API server can deliver its own write back.
 //
-// The delay for those own-write events grows per object (echoBackoff): the
+// An update that only stamps status.lastSyncTime enqueues nothing: every
+// successful pass writes it, and the periodic resync already covers it.
+//
+// The delay for the remaining own-write events grows per object (echoBackoff): the
 // first few follow within milliseconds, but an object whose reconcile keeps
 // changing its own status, even while succeeding, is slowed down to one pass
 // per resync interval. A user change resets it.
@@ -204,7 +207,7 @@ func newKindController(mgr ctrl.Manager, obj client.Object) *builder.Builder {
 		})).
 		Watches(obj, handler.Funcs{
 			UpdateFunc: func(_ context.Context, e event.UpdateEvent, q workqueue.RateLimitingInterface) {
-				if e.ObjectNew == nil || isUserChange(e) {
+				if e.ObjectNew == nil || isUserChange(e) || isSyncTimeOnlyChange(e) {
 					return
 				}
 				key := client.ObjectKeyFromObject(e.ObjectNew)
@@ -271,6 +274,33 @@ func (b *echoBackoff) forget(key k8stypes.NamespacedName) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.state, key)
+}
+
+// isSyncTimeOnlyChange reports whether an update changed nothing but
+// status.lastSyncTime. Every successful reconcile stamps that field, so
+// reconciling in response to it would make each pass schedule the next: with
+// enough objects of a kind to keep passes more than a second apart, that is
+// an endless loop of AWS calls at whatever rate the work queue allows.
+func isSyncTimeOnlyChange(e event.UpdateEvent) bool {
+	if e.ObjectOld == nil || e.ObjectNew == nil {
+		return false
+	}
+	if !reflect.DeepEqual(e.ObjectOld.GetFinalizers(), e.ObjectNew.GetFinalizers()) {
+		return false
+	}
+	before, ok1 := statusWithoutSyncTime(e.ObjectOld)
+	after, ok2 := statusWithoutSyncTime(e.ObjectNew)
+	return ok1 && ok2 && reflect.DeepEqual(before, after)
+}
+
+func statusWithoutSyncTime(obj client.Object) (map[string]interface{}, bool) {
+	u, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return nil, false
+	}
+	status, _ := u["status"].(map[string]interface{})
+	delete(status, "lastSyncTime")
+	return status, true
 }
 
 // isUserChange reports whether an update touched anything other than status,

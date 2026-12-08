@@ -166,3 +166,54 @@ func TestEchoBackoff(t *testing.T) {
 		t.Errorf("delay after a quiet period = %v, want %v", d, echoBaseDelay)
 	}
 }
+
+func TestIsSyncTimeOnlyChange(t *testing.T) {
+	base := func() *awsv1alpha1.DBInstance {
+		db := dbInstanceCR()
+		t0 := metav1.NewTime(time.Unix(1_700_000_000, 0))
+		db.Status.DBInstanceARN = testDBInstanceARN
+		db.Status.LastSyncTime = &t0
+		return db
+	}
+	later := metav1.NewTime(time.Unix(1_700_000_300, 0))
+	cases := []struct {
+		name   string
+		mutate func(*awsv1alpha1.DBInstance)
+		want   bool
+	}{
+		{"only lastSyncTime", func(db *awsv1alpha1.DBInstance) { db.Status.LastSyncTime = &later }, true},
+		{"nothing", func(*awsv1alpha1.DBInstance) {}, true},
+		{"lastSyncTime and another status field", func(db *awsv1alpha1.DBInstance) {
+			db.Status.LastSyncTime = &later
+			db.Status.DBInstanceStatus = "available"
+		}, false},
+		{"condition", func(db *awsv1alpha1.DBInstance) {
+			apimeta.SetStatusCondition(&db.Status.Conditions, metav1.Condition{Type: awsv1alpha1.ConditionReady, Status: metav1.ConditionTrue, Reason: "Synced"})
+		}, false},
+		{"finalizer", func(db *awsv1alpha1.DBInstance) { db.Finalizers = nil }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			n := base()
+			tc.mutate(n)
+			if got := isSyncTimeOnlyChange(event.UpdateEvent{ObjectOld: base(), ObjectNew: n}); got != tc.want {
+				t.Errorf("isSyncTimeOnlyChange = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTrustPolicyMatches(t *testing.T) {
+	spec := `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"pods.eks.amazonaws.com"},"Action":["sts:AssumeRole","sts:TagSession"]}]}`
+	// As GetRole returns it: URL-encoded.
+	encoded := "%7B%22Version%22%3A%222012-10-17%22%2C%22Statement%22%3A%5B%7B%22Effect%22%3A%22Allow%22%2C%22Principal%22%3A%7B%22Service%22%3A%22pods.eks.amazonaws.com%22%7D%2C%22Action%22%3A%5B%22sts%3AAssumeRole%22%2C%22sts%3ATagSession%22%5D%7D%5D%7D"
+	if !trustPolicyMatches(encoded, spec) {
+		t.Error("URL-encoded live policy must match the same document in spec")
+	}
+	if !trustPolicyMatches(encoded, "{\n  \"Statement\": [{\"Action\": [\"sts:AssumeRole\", \"sts:TagSession\"], \"Principal\": {\"Service\": \"pods.eks.amazonaws.com\"}, \"Effect\": \"Allow\"}],\n  \"Version\": \"2012-10-17\"\n}") {
+		t.Error("whitespace and key order must not count as drift")
+	}
+	if trustPolicyMatches(encoded, `{"Version":"2012-10-17","Statement":[]}`) {
+		t.Error("a different document must not match")
+	}
+}
