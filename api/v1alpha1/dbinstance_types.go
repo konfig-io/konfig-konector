@@ -21,6 +21,13 @@ import (
 )
 
 // DBInstanceSpec defines the desired state of an RDS DB Instance.
+//
+// An instance is either standalone or a member of a DBCluster (Aurora). A
+// member names its cluster in dbClusterRef and leaves out the settings the
+// cluster owns: credentials, storage, backups, networking and port.
+// +kubebuilder:validation:XValidation:rule="has(self.dbClusterRef) || (has(self.masterUsername) && has(self.masterUserPasswordRef) && has(self.allocatedStorage))",message="masterUsername, masterUserPasswordRef and allocatedStorage are required unless dbClusterRef is set"
+// +kubebuilder:validation:XValidation:rule="!has(self.dbClusterRef) || !(has(self.masterUsername) || has(self.masterUserPasswordRef) || has(self.allocatedStorage) || has(self.maxAllocatedStorage) || has(self.dbName) || has(self.storageType) || has(self.storageEncrypted) || has(self.kmsKeyId) || has(self.iops) || has(self.storageThroughput) || has(self.multiAZ) || has(self.backupRetentionPeriod) || has(self.preferredBackupWindow) || has(self.vpcSecurityGroupRefs) || has(self.port) || has(self.engineVersion) || has(self.enableIAMDatabaseAuthentication) || has(self.enabledCloudwatchLogsExports) || has(self.copyTagsToSnapshot) || has(self.deletionProtection))",message="with dbClusterRef set, these fields are managed by the DB cluster and must be unset: masterUsername, masterUserPasswordRef, allocatedStorage, maxAllocatedStorage, dbName, storageType, storageEncrypted, kmsKeyId, iops, storageThroughput, multiAZ, backupRetentionPeriod, preferredBackupWindow, vpcSecurityGroupRefs, port, engineVersion, enableIAMDatabaseAuthentication, enabledCloudwatchLogsExports, copyTagsToSnapshot, deletionProtection"
+// +kubebuilder:validation:XValidation:rule="has(self.dbClusterRef) == has(oldSelf.dbClusterRef)",message="dbClusterRef cannot be added or removed after creation"
 type DBInstanceSpec struct {
 	// ProviderRef selects the AWSProvider (account/region) this resource is
 	// reconciled against. Defaults to the namespace annotation, then the
@@ -47,21 +54,37 @@ type DBInstanceSpec struct {
 	// +optional
 	EngineVersion string `json:"engineVersion,omitempty"`
 
-	// MasterUsername is the login name for the master user. Immutable after creation.
+	// DBClusterRef is the name of a DBCluster CR in the same namespace. When
+	// set, the instance is created as a member of that cluster (Aurora) and
+	// the cluster's settings apply. Immutable after creation.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="dbClusterRef is immutable"
+	// +optional
+	DBClusterRef string `json:"dbClusterRef,omitempty"`
+
+	// MasterUsername is the login name for the master user. Immutable after
+	// creation. Required for a standalone instance; must be unset when
+	// dbClusterRef is set.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="masterUsername is immutable"
-	MasterUsername string `json:"masterUsername"`
+	// +optional
+	MasterUsername string `json:"masterUsername,omitempty"`
 
-	// MasterUserPasswordRef references a Kubernetes Secret containing the master password.
-	MasterUserPasswordRef SecretRef `json:"masterUserPasswordRef"`
+	// MasterUserPasswordRef references a Kubernetes Secret containing the
+	// master password. Required for a standalone instance; must be unset when
+	// dbClusterRef is set.
+	// +optional
+	MasterUserPasswordRef *SecretRef `json:"masterUserPasswordRef,omitempty"`
 
 	// DBName is the name of the initial database. Immutable after creation.
 	// +optional
 	DBName string `json:"dbName,omitempty"`
 
-	// AllocatedStorage is the storage size in GiB.
+	// AllocatedStorage is the storage size in GiB. Required for a standalone
+	// instance; must be unset when dbClusterRef is set.
 	// +kubebuilder:validation:Minimum=5
-	AllocatedStorage int32 `json:"allocatedStorage"`
+	// +optional
+	AllocatedStorage int32 `json:"allocatedStorage,omitempty"`
 
 	// StorageType is the storage type: gp2, gp3, or io1.
 	// +kubebuilder:validation:Enum=gp2;gp3;io1;standard
@@ -111,6 +134,8 @@ type DBInstanceSpec struct {
 	DeletionProtection bool `json:"deletionProtection,omitempty"`
 
 	// SkipFinalSnapshot skips the final snapshot when the instance is deleted.
+	// Ignored for a cluster member: the cluster owns backups, so no final
+	// snapshot is taken.
 	// +optional
 	SkipFinalSnapshot bool `json:"skipFinalSnapshot,omitempty"`
 

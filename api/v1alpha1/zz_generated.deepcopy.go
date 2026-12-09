@@ -51314,7 +51314,11 @@ func (in *DBInstanceSpec) DeepCopyInto(out *DBInstanceSpec) {
 		*out = new(ProviderRef)
 		**out = **in
 	}
-	out.MasterUserPasswordRef = in.MasterUserPasswordRef
+	if in.MasterUserPasswordRef != nil {
+		in, out := &in.MasterUserPasswordRef, &out.MasterUserPasswordRef
+		*out = new(SecretRef)
+		**out = **in
+	}
 	if in.VPCSecurityGroupRefs != nil {
 		in, out := &in.VPCSecurityGroupRefs, &out.VPCSecurityGroupRefs
 		*out = make([]SecurityGroupRef, len(*in))
