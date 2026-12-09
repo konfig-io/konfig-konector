@@ -189,6 +189,39 @@ func TestDBInstanceClusterMember(t *testing.T) {
 			t.Errorf("DBInstanceClass = %q, want db.r6g.large", aws.ToString(in.DBInstanceClass))
 		}
 	})
+
+	t.Run("delete skips the final snapshot even when skipFinalSnapshot is false", func(t *testing.T) {
+		ctx := context.Background()
+		scheme := dbInstanceScheme(t)
+		f := &fakeDBInstanceAPI{
+			delete: func(_ context.Context, _ *awsrds.DeleteDBInstanceInput) (*awsrds.DeleteDBInstanceOutput, error) {
+				return &awsrds.DeleteDBInstanceOutput{}, nil
+			},
+		}
+		now := metav1.Now()
+		db := auroraMemberCR(func(db *awsv1alpha1.DBInstance) {
+			db.DeletionTimestamp = &now
+			db.Spec.SkipFinalSnapshot = false
+		})
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&awsv1alpha1.DBInstance{}).
+			WithObjects(db).Build()
+		r := &DBInstanceReconciler{Client: c, Scheme: scheme, RDSClient: f}
+
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatalf("reconcile: %v", err)
+		}
+		if !f.deleteCalled {
+			t.Fatal("expected DeleteDBInstance to be called")
+		}
+		// RDS rejects a final snapshot for a cluster member: the cluster owns backups.
+		if !aws.ToBool(f.deleteInput.SkipFinalSnapshot) {
+			t.Error("expected SkipFinalSnapshot=true for a cluster member")
+		}
+		if f.deleteInput.FinalDBSnapshotIdentifier != nil {
+			t.Errorf("expected no FinalDBSnapshotIdentifier, got %q", aws.ToString(f.deleteInput.FinalDBSnapshotIdentifier))
+		}
+	})
 }
 
 func TestDBInstanceStandaloneModifyStillSendsStorage(t *testing.T) {

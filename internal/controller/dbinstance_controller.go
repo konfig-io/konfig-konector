@@ -368,7 +368,8 @@ func (r *DBInstanceReconciler) updateDBInstance(ctx context.Context, db *awsv1al
 }
 
 func (r *DBInstanceReconciler) deleteDBInstance(ctx context.Context, db *awsv1alpha1.DBInstance) error {
-	skipSnapshot := db.Spec.SkipFinalSnapshot
+	// RDS rejects a final snapshot for a cluster member: the cluster owns backups.
+	skipSnapshot := db.Spec.SkipFinalSnapshot || isClusterMember(db)
 	input := &awsrds.DeleteDBInstanceInput{
 		DBInstanceIdentifier: aws.String(db.Spec.DBInstanceIdentifier),
 		SkipFinalSnapshot:    aws.Bool(skipSnapshot),

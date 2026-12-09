@@ -134,6 +134,8 @@ type DBInstanceSpec struct {
 	DeletionProtection bool `json:"deletionProtection,omitempty"`
 
 	// SkipFinalSnapshot skips the final snapshot when the instance is deleted.
+	// Ignored for a cluster member: the cluster owns backups, so no final
+	// snapshot is taken.
 	// +optional
 	SkipFinalSnapshot bool `json:"skipFinalSnapshot,omitempty"`
 
