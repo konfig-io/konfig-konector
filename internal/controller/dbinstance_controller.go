@@ -26,6 +26,7 @@ import (
 	awsrds "github.com/aws/aws-sdk-go-v2/service/rds"
 	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -61,6 +62,7 @@ type DBInstanceReconciler struct {
 // +kubebuilder:rbac:groups=aws.konfig.io,resources=dbinstances/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=aws.konfig.io,resources=dbinstances/finalizers,verbs=update
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups=aws.konfig.io,resources=dbclusters,verbs=get;list;watch
 
 func (r *DBInstanceReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
@@ -161,11 +163,6 @@ func (r *DBInstanceReconciler) reconcileDBInstance(ctx context.Context, db *awsv
 	}
 
 	// Create new instance.
-	password, err := r.resolveSecret(ctx, db.Namespace, db.Spec.MasterUserPasswordRef)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-
 	sgIDs, err := r.resolveSGIDs(ctx, db.Namespace, db.Spec.VPCSecurityGroupRefs)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -175,14 +172,28 @@ func (r *DBInstanceReconciler) reconcileDBInstance(ctx context.Context, db *awsv
 		DBInstanceIdentifier: aws.String(db.Spec.DBInstanceIdentifier),
 		DBInstanceClass:      aws.String(db.Spec.DBInstanceClass),
 		Engine:               aws.String(db.Spec.Engine),
-		MasterUsername:       aws.String(db.Spec.MasterUsername),
-		MasterUserPassword:   aws.String(password),
-		AllocatedStorage:     aws.Int32(db.Spec.AllocatedStorage),
-		MultiAZ:              aws.Bool(db.Spec.MultiAZ),
 		PubliclyAccessible:   aws.Bool(db.Spec.PubliclyAccessible),
-		StorageEncrypted:     aws.Bool(db.Spec.StorageEncrypted),
-		DeletionProtection:   aws.Bool(db.Spec.DeletionProtection),
 		Tags:                 rdsTagsFromMap(db.Spec.Tags),
+	}
+	if isClusterMember(db) {
+		// The cluster owns credentials, storage, backups and networking; RDS
+		// rejects them on a member, and CEL keeps them out of the spec.
+		clusterID, err := r.resolveClusterID(ctx, db)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		input.DBClusterIdentifier = aws.String(clusterID)
+	} else {
+		password, err := r.resolveSecret(ctx, db.Namespace, db.Spec.MasterUserPasswordRef)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		input.MasterUsername = aws.String(db.Spec.MasterUsername)
+		input.MasterUserPassword = aws.String(password)
+		input.AllocatedStorage = aws.Int32(db.Spec.AllocatedStorage)
+		input.MultiAZ = aws.Bool(db.Spec.MultiAZ)
+		input.StorageEncrypted = aws.Bool(db.Spec.StorageEncrypted)
+		input.DeletionProtection = aws.Bool(db.Spec.DeletionProtection)
 	}
 	if db.Spec.EngineVersion != "" {
 		input.EngineVersion = aws.String(db.Spec.EngineVersion)
@@ -294,10 +305,12 @@ func (r *DBInstanceReconciler) updateDBInstance(ctx context.Context, db *awsv1al
 	input := &awsrds.ModifyDBInstanceInput{
 		DBInstanceIdentifier: aws.String(db.Spec.DBInstanceIdentifier),
 		DBInstanceClass:      aws.String(db.Spec.DBInstanceClass),
-		AllocatedStorage:     aws.Int32(db.Spec.AllocatedStorage),
-		MultiAZ:              aws.Bool(db.Spec.MultiAZ),
-		DeletionProtection:   aws.Bool(db.Spec.DeletionProtection),
 		ApplyImmediately:     aws.Bool(true),
+	}
+	if !isClusterMember(db) {
+		input.AllocatedStorage = aws.Int32(db.Spec.AllocatedStorage)
+		input.MultiAZ = aws.Bool(db.Spec.MultiAZ)
+		input.DeletionProtection = aws.Bool(db.Spec.DeletionProtection)
 	}
 	if len(sgIDs) > 0 {
 		input.VpcSecurityGroupIds = sgIDs
@@ -370,7 +383,33 @@ func (r *DBInstanceReconciler) deleteDBInstance(ctx context.Context, db *awsv1al
 	return err
 }
 
-func (r *DBInstanceReconciler) resolveSecret(ctx context.Context, namespace string, ref awsv1alpha1.SecretRef) (string, error) {
+// isClusterMember reports whether the instance joins a DBCluster (Aurora).
+func isClusterMember(db *awsv1alpha1.DBInstance) bool {
+	return db.Spec.DBClusterRef != ""
+}
+
+// resolveClusterID returns the AWS identifier of the DBCluster the instance
+// joins. It waits (dependencyNotReady) until that cluster is available, since
+// RDS refuses to add an instance to a cluster that is still being created.
+func (r *DBInstanceReconciler) resolveClusterID(ctx context.Context, db *awsv1alpha1.DBInstance) (string, error) {
+	dbc := &awsv1alpha1.DBCluster{}
+	key := k8stypes.NamespacedName{Name: db.Spec.DBClusterRef, Namespace: db.Namespace}
+	if err := r.Get(ctx, key, dbc); err != nil {
+		if apierrors.IsNotFound(err) {
+			return "", &dependencyNotReady{msg: fmt.Sprintf("DBCluster %s not found", key)}
+		}
+		return "", err
+	}
+	if dbc.Status.Status != "available" {
+		return "", &dependencyNotReady{msg: fmt.Sprintf("DBCluster %s is not available yet (status %q)", key, dbc.Status.Status)}
+	}
+	return dbc.Spec.DBClusterIdentifier, nil
+}
+
+func (r *DBInstanceReconciler) resolveSecret(ctx context.Context, namespace string, ref *awsv1alpha1.SecretRef) (string, error) {
+	if ref == nil {
+		return "", fmt.Errorf("masterUserPasswordRef is not set")
+	}
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, k8stypes.NamespacedName{Name: ref.Name, Namespace: namespace}, secret); err != nil {
 		return "", fmt.Errorf("get secret %s/%s: %w", namespace, ref.Name, err)

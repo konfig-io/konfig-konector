@@ -291,6 +291,11 @@ func rdsPlaceholderPasswordRef() awsv1alpha1.SecretRef {
 	return awsv1alpha1.SecretRef{Name: "CHANGEME-db-password", Key: "password"}
 }
 
+func rdsPlaceholderPasswordRefPtr() *awsv1alpha1.SecretRef {
+	ref := rdsPlaceholderPasswordRef()
+	return &ref
+}
+
 func exportDBClusters(ctx context.Context, clients *awsclient.Clients, opts *export.Options) ([]client.Object, error) {
 	var objs []client.Object
 	p := awsrds.NewDescribeDBClustersPaginator(clients.RDS, &awsrds.DescribeDBClustersInput{})
@@ -395,7 +400,7 @@ func exportDBInstances(ctx context.Context, clients *awsclient.Clients, opts *ex
 					// SECURITY: the master password is write-only in AWS and can
 					// never be exported. The operator will need a real Secret named
 					// here (or the ref edited) before this CR is applied.
-					MasterUserPasswordRef:        rdsPlaceholderPasswordRef(),
+					MasterUserPasswordRef:        rdsPlaceholderPasswordRefPtr(),
 					DBName:                       aws.ToString(i.DBName),
 					AllocatedStorage:             aws.ToInt32(i.AllocatedStorage),
 					StorageType:                  aws.ToString(i.StorageType),

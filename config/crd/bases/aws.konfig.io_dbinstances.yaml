@@ -50,10 +50,18 @@ spec:
           metadata:
             type: object
           spec:
-            description: DBInstanceSpec defines the desired state of an RDS DB Instance.
+            description: |-
+              DBInstanceSpec defines the desired state of an RDS DB Instance.
+
+
+              An instance is either standalone or a member of a DBCluster (Aurora). A
+              member names its cluster in dbClusterRef and leaves out the settings the
+              cluster owns: credentials, storage, backups, networking and port.
             properties:
               allocatedStorage:
-                description: AllocatedStorage is the storage size in GiB.
+                description: |-
+                  AllocatedStorage is the storage size in GiB. Required for a standalone
+                  instance; must be unset when dbClusterRef is set.
                 format: int32
                 minimum: 5
                 type: integer
@@ -71,6 +79,16 @@ spec:
               copyTagsToSnapshot:
                 description: CopyTagsToSnapshot copies tags to automated DB snapshots.
                 type: boolean
+              dbClusterRef:
+                description: |-
+                  DBClusterRef is the name of a DBCluster CR in the same namespace. When
+                  set, the instance is created as a member of that cluster (Aurora) and
+                  the cluster's settings apply. Immutable after creation.
+                minLength: 1
+                type: string
+                x-kubernetes-validations:
+                - message: dbClusterRef is immutable
+                  rule: self == oldSelf
               dbInstanceClass:
                 description: DBInstanceClass is the compute and memory capacity (e.g.
                   db.t3.micro).
@@ -134,8 +152,10 @@ spec:
                 description: KMSKeyID is the KMS key ARN/ID for storage encryption.
                 type: string
               masterUserPasswordRef:
-                description: MasterUserPasswordRef references a Kubernetes Secret
-                  containing the master password.
+                description: |-
+                  MasterUserPasswordRef references a Kubernetes Secret containing the
+                  master password. Required for a standalone instance; must be unset when
+                  dbClusterRef is set.
                 properties:
                   key:
                     description: Key is the key within the Secret whose value to use.
@@ -148,8 +168,10 @@ spec:
                 - name
                 type: object
               masterUsername:
-                description: MasterUsername is the login name for the master user.
-                  Immutable after creation.
+                description: |-
+                  MasterUsername is the login name for the master user. Immutable after
+                  creation. Required for a standalone instance; must be unset when
+                  dbClusterRef is set.
                 minLength: 1
                 type: string
                 x-kubernetes-validations:
@@ -254,13 +276,32 @@ spec:
                   type: object
                 type: array
             required:
-            - allocatedStorage
             - dbInstanceClass
             - dbInstanceIdentifier
             - engine
-            - masterUserPasswordRef
-            - masterUsername
             type: object
+            x-kubernetes-validations:
+            - message: masterUsername, masterUserPasswordRef and allocatedStorage
+                are required unless dbClusterRef is set
+              rule: has(self.dbClusterRef) || (has(self.masterUsername) && has(self.masterUserPasswordRef)
+                && has(self.allocatedStorage))
+            - message: 'with dbClusterRef set, these fields are managed by the DB
+                cluster and must be unset: masterUsername, masterUserPasswordRef,
+                allocatedStorage, maxAllocatedStorage, dbName, storageType, storageEncrypted,
+                kmsKeyId, iops, storageThroughput, multiAZ, backupRetentionPeriod,
+                preferredBackupWindow, vpcSecurityGroupRefs, port, engineVersion,
+                enableIAMDatabaseAuthentication, enabledCloudwatchLogsExports, copyTagsToSnapshot,
+                deletionProtection'
+              rule: '!has(self.dbClusterRef) || !(has(self.masterUsername) || has(self.masterUserPasswordRef)
+                || has(self.allocatedStorage) || has(self.maxAllocatedStorage) ||
+                has(self.dbName) || has(self.storageType) || has(self.storageEncrypted)
+                || has(self.kmsKeyId) || has(self.iops) || has(self.storageThroughput)
+                || has(self.multiAZ) || has(self.backupRetentionPeriod) || has(self.preferredBackupWindow)
+                || has(self.vpcSecurityGroupRefs) || has(self.port) || has(self.engineVersion)
+                || has(self.enableIAMDatabaseAuthentication) || has(self.enabledCloudwatchLogsExports)
+                || has(self.copyTagsToSnapshot) || has(self.deletionProtection))'
+            - message: dbClusterRef cannot be added or removed after creation
+              rule: has(self.dbClusterRef) == has(oldSelf.dbClusterRef)
           status:
             description: DBInstanceStatus defines the observed state of DBInstance.
             properties:
