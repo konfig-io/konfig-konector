@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	awslambda "github.com/aws/aws-sdk-go-v2/service/lambda"
 	"github.com/aws/aws-sdk-go-v2/service/lambda/types"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -122,6 +123,17 @@ func (r *LambdaFunctionReconciler) reconcileFunction(ctx context.Context, fn *aw
 	}
 
 	createIn := r.buildInput(fn, roleArn)
+	// shortcut: removing spec.vpcConfig does not detach the function from its
+	// VPC (that needs an explicit empty VpcConfig); detaching would also strip
+	// VPC settings made out of band on functions that never declared vpcConfig.
+	if fn.Spec.VpcConfig != nil {
+		if createIn.SubnetIDs, err = resolveSubnetIDs(ctx, r.Client, fn.Namespace, fn.Spec.VpcConfig.SubnetRefs); err != nil {
+			return ctrl.Result{}, err
+		}
+		if createIn.SecurityGroupIDs, err = resolveSGIDs(ctx, r.Client, fn.Namespace, fn.Spec.VpcConfig.SecurityGroupRefs); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 
 	if fn.Status.FunctionARN != "" {
 		existing, err := lambdahelper.GetFunction(ctx, r.LambdaClient, fn.Spec.FunctionName)
@@ -140,24 +152,7 @@ func (r *LambdaFunctionReconciler) reconcileFunction(ctx context.Context, fn *aw
 			}
 
 			if fn.Status.ObservedGeneration != fn.Generation {
-				if err := lambdahelper.UpdateFunctionConfiguration(ctx, r.LambdaClient, createIn); err != nil {
-					return ctrl.Result{}, fmt.Errorf("update Lambda config: %w", err)
-				}
-				if err := lambdahelper.UpdateFunctionCode(ctx, r.LambdaClient, createIn); err != nil {
-					return ctrl.Result{}, fmt.Errorf("update Lambda code: %w", err)
-				}
-				if fn.Spec.ReservedConcurrency != nil {
-					rc := *fn.Spec.ReservedConcurrency
-					if rc == -1 {
-						if err := lambdahelper.DeleteReservedConcurrency(ctx, r.LambdaClient, fn.Spec.FunctionName); err != nil {
-							return ctrl.Result{}, fmt.Errorf("delete reserved concurrency: %w", err)
-						}
-					} else {
-						if err := lambdahelper.SetReservedConcurrency(ctx, r.LambdaClient, fn.Spec.FunctionName, rc); err != nil {
-							return ctrl.Result{}, fmt.Errorf("set reserved concurrency: %w", err)
-						}
-					}
-				}
+				return r.applyUpdate(ctx, fn, existing, createIn)
 			}
 
 			fn.Status.ObservedGeneration = fn.Generation
@@ -175,8 +170,82 @@ func (r *LambdaFunctionReconciler) reconcileFunction(ctx context.Context, fn *aw
 		fn.Status.FunctionARN = *created.FunctionArn
 	}
 	fn.Status.State = string(created.State)
+	// CreateFunction applied the whole spec: without this the first Active
+	// pass would re-send the same config and code as an update.
+	fn.Status.ObservedGeneration = fn.Generation
 	_ = r.setCondition(ctx, fn, awsv1alpha1.ConditionReady, metav1.ConditionFalse, "Provisioning", "Lambda function is Pending")
 	return requeueLambdaPolling, nil
+}
+
+// conditionLambdaUpdate records how far a spec update has got, so each step
+// runs once even though the reconcile requeues while Lambda applies it. Its
+// ObservedGeneration ties it to one generation; it is removed once converged.
+const (
+	conditionLambdaUpdate     = "UpdateInProgress"
+	lambdaUpdateConfigApplied = "ConfigurationApplied"
+	lambdaUpdateCodeApplied   = "CodeApplied"
+)
+
+// applyUpdate pushes a changed spec to an existing function one step per pass:
+// configuration, then code, then reserved concurrency. Lambda rejects a second
+// update with ResourceConflictException (409) while LastUpdateStatus is
+// InProgress, so each step waits (by requeueing) for the previous one to finish.
+func (r *LambdaFunctionReconciler) applyUpdate(ctx context.Context, fn *awsv1alpha1.LambdaFunction, existing *types.FunctionConfiguration, createIn lambdahelper.CreateFunctionInput) (ctrl.Result, error) {
+	logger := log.FromContext(ctx)
+	if existing.LastUpdateStatus == types.LastUpdateStatusInProgress {
+		logger.Info("waiting for Lambda update to finish", "lastUpdateStatus", existing.LastUpdateStatus)
+		return requeueLambdaPolling, nil
+	}
+	conflict := func(step string, err error) (ctrl.Result, error) {
+		if lambdahelper.IsConflict(err) {
+			logger.Info("Lambda update in progress, retrying", "step", step)
+			return requeueLambdaPolling, nil
+		}
+		return ctrl.Result{}, fmt.Errorf("%s: %w", step, err)
+	}
+
+	stage := ""
+	if c := meta.FindStatusCondition(fn.Status.Conditions, conditionLambdaUpdate); c != nil && c.ObservedGeneration == fn.Generation {
+		stage = c.Reason
+	}
+	if stage != "" && existing.LastUpdateStatus == types.LastUpdateStatusFailed {
+		// Our last step failed in Lambda (e.g. ENI creation denied): report it
+		// and start over from the configuration step on the next pass.
+		meta.RemoveStatusCondition(&fn.Status.Conditions, conditionLambdaUpdate)
+		return ctrl.Result{}, fmt.Errorf("lambda update failed (%s): %s", existing.LastUpdateStatusReasonCode, aws.ToString(existing.LastUpdateStatusReason))
+	}
+
+	switch stage {
+	case "":
+		if err := lambdahelper.UpdateFunctionConfiguration(ctx, r.LambdaClient, createIn); err != nil {
+			return conflict("update Lambda config", err)
+		}
+		return requeueLambdaPolling, r.setCondition(ctx, fn, conditionLambdaUpdate, metav1.ConditionTrue, lambdaUpdateConfigApplied, "configuration sent; waiting before code update")
+	case lambdaUpdateConfigApplied:
+		if err := lambdahelper.UpdateFunctionCode(ctx, r.LambdaClient, createIn); err != nil {
+			return conflict("update Lambda code", err)
+		}
+		return requeueLambdaPolling, r.setCondition(ctx, fn, conditionLambdaUpdate, metav1.ConditionTrue, lambdaUpdateCodeApplied, "code sent; waiting before final steps")
+	}
+
+	if fn.Spec.ReservedConcurrency != nil {
+		rc := *fn.Spec.ReservedConcurrency
+		if rc == -1 {
+			if err := lambdahelper.DeleteReservedConcurrency(ctx, r.LambdaClient, fn.Spec.FunctionName); err != nil {
+				return conflict("delete reserved concurrency", err)
+			}
+		} else {
+			if err := lambdahelper.SetReservedConcurrency(ctx, r.LambdaClient, fn.Spec.FunctionName, rc); err != nil {
+				return conflict("set reserved concurrency", err)
+			}
+		}
+	}
+
+	meta.RemoveStatusCondition(&fn.Status.Conditions, conditionLambdaUpdate)
+	fn.Status.ObservedGeneration = fn.Generation
+	now := metav1.Now()
+	fn.Status.LastSyncTime = &now
+	return requeueResult(), r.setCondition(ctx, fn, awsv1alpha1.ConditionReady, metav1.ConditionTrue, awsv1alpha1.ReasonSynced, "Lambda function active")
 }
 
 func (r *LambdaFunctionReconciler) resolveRole(ctx context.Context, fn *awsv1alpha1.LambdaFunction) (string, error) {
