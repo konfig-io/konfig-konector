@@ -48,6 +48,7 @@ type fakeDBInstanceAPI struct {
 	modifyCalled bool
 	deleteCalled bool
 	createInput  *awsrds.CreateDBInstanceInput
+	modifyInput  *awsrds.ModifyDBInstanceInput
 	deleteInput  *awsrds.DeleteDBInstanceInput
 }
 
@@ -69,6 +70,7 @@ func (f *fakeDBInstanceAPI) CreateDBInstance(ctx context.Context, params *awsrds
 
 func (f *fakeDBInstanceAPI) ModifyDBInstance(ctx context.Context, params *awsrds.ModifyDBInstanceInput, _ ...func(*awsrds.Options)) (*awsrds.ModifyDBInstanceOutput, error) {
 	f.modifyCalled = true
+	f.modifyInput = params
 	if f.modify == nil {
 		return nil, fmt.Errorf("unexpected call to ModifyDBInstance")
 	}
@@ -120,7 +122,7 @@ func dbInstanceCR(mutate ...func(*awsv1alpha1.DBInstance)) *awsv1alpha1.DBInstan
 			DBInstanceClass:       "db.t3.micro",
 			Engine:                "postgres",
 			MasterUsername:        "admin",
-			MasterUserPasswordRef: awsv1alpha1.SecretRef{Name: "db-creds", Key: "password"},
+			MasterUserPasswordRef: &awsv1alpha1.SecretRef{Name: "db-creds", Key: "password"},
 			AllocatedStorage:      20,
 			SkipFinalSnapshot:     true,
 		},

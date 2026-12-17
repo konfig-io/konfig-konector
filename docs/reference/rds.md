@@ -203,10 +203,11 @@ Creates and manages an RDS database instance.
 | `dbInstanceClass` | `string` | ✅ | Instance class (e.g. `db.t3.micro`, `db.r6g.large`). |
 | `engine` | `string` | ✅ | Database engine: `mysql`, `postgres`, `mariadb`, `oracle-ee`, `sqlserver-se`. |
 | `engineVersion` | `string` | ✅ | Engine version (e.g. `8.0`, `15.4`). |
-| `masterUsername` | `string` | ✅ | Master username. Immutable after creation. |
-| `masterUserPasswordRef` | `SecretRef` | ✅ | Reference to a Kubernetes Secret containing the password. |
+| `dbClusterRef` | `string` | | Name of a `DBCluster` CR in the same namespace. Makes this instance a member of that Aurora cluster; see [Aurora cluster members](#aurora-cluster-members). Immutable. |
+| `masterUsername` | `string` | ✅* | Master username. Immutable after creation. |
+| `masterUserPasswordRef` | `SecretRef` | ✅* | Reference to a Kubernetes Secret containing the password. |
 | `dbName` | `string` | | Initial database name. |
-| `allocatedStorage` | `int32` | ✅ | Storage size in GiB. |
+| `allocatedStorage` | `int32` | ✅* | Storage size in GiB. |
 | `storageType` | `string` | | `gp2`, `gp3`, `io1`, or `io2`. Default: `gp2`. |
 | `storageEncrypted` | `bool` | | Enable storage encryption. Default: `false`. |
 | `kmsKeyId` | `string` | | KMS key ID for encryption. Uses AWS-managed key if not set. |
@@ -234,6 +235,32 @@ Creates and manages an RDS database instance.
 | `deletionProtection` | `bool` | | Prevent accidental deletion. Default: `false`. |
 | `skipFinalSnapshot` | `bool` | | Skip final snapshot on deletion. Default: `false`. |
 | `tags` | `map[string]string` | | AWS resource tags. |
+
+\* Required for a standalone instance. Must be unset when `dbClusterRef` is set.
+
+### Aurora cluster members
+
+Set `dbClusterRef` to add the instance to a `DBCluster` (Aurora). The controller waits until the cluster's status is `available`, then calls `CreateDBInstance` with `DBClusterIdentifier`. The `engine` must match the cluster's engine.
+
+The cluster owns credentials, storage, backups, networking and the port, so a member leaves these out. The API server rejects a member that sets any of them: `masterUsername`, `masterUserPasswordRef`, `allocatedStorage`, `maxAllocatedStorage`, `dbName`, `storageType`, `storageEncrypted`, `kmsKeyId`, `iops`, `storageThroughput`, `multiAZ`, `backupRetentionPeriod`, `preferredBackupWindow`, `vpcSecurityGroupRefs`, `port`, `engineVersion`, `enableIAMDatabaseAuthentication`, `enabledCloudwatchLogsExports`, `copyTagsToSnapshot`, `deletionProtection`. Set them on the `DBCluster` instead.
+
+`dbClusterRef` cannot be added, changed or removed after creation.
+
+```yaml
+apiVersion: aws.konfig.io/v1alpha1
+kind: DBInstance
+metadata:
+  name: my-aurora-writer
+  namespace: platform
+spec:
+  dbInstanceIdentifier: my-aurora-writer
+  dbClusterRef: my-aurora-cluster      # a DBCluster CR in this namespace
+  dbInstanceClass: db.r6g.large        # db.serverless for Aurora Serverless v2
+  engine: aurora-postgresql            # must match the cluster
+  dbSubnetGroupRef: my-db-subnet-group
+  publiclyAccessible: false
+  skipFinalSnapshot: true
+```
 
 ### Status Fields
 
