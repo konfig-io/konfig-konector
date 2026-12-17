@@ -388,74 +388,123 @@ func exportDBInstances(ctx context.Context, clients *awsclient.Clients, opts *ex
 			return nil, fmt.Errorf("describe db instances: %w", err)
 		}
 		for _, i := range page.DBInstances {
-			id := aws.ToString(i.DBInstanceIdentifier)
-			inst := &awsv1alpha1.DBInstance{
-				ObjectMeta: export.ObjectMeta(id, opts),
-				Spec: awsv1alpha1.DBInstanceSpec{
-					DBInstanceIdentifier: id,
-					DBInstanceClass:      aws.ToString(i.DBInstanceClass),
-					Engine:               aws.ToString(i.Engine),
-					EngineVersion:        aws.ToString(i.EngineVersion),
-					MasterUsername:       aws.ToString(i.MasterUsername),
-					// SECURITY: the master password is write-only in AWS and can
-					// never be exported. The operator will need a real Secret named
-					// here (or the ref edited) before this CR is applied.
-					MasterUserPasswordRef:        rdsPlaceholderPasswordRefPtr(),
-					DBName:                       aws.ToString(i.DBName),
-					AllocatedStorage:             aws.ToInt32(i.AllocatedStorage),
-					StorageType:                  aws.ToString(i.StorageType),
-					StorageEncrypted:             aws.ToBool(i.StorageEncrypted),
-					KMSKeyID:                     aws.ToString(i.KmsKeyId),
-					MultiAZ:                      aws.ToBool(i.MultiAZ),
-					PubliclyAccessible:           aws.ToBool(i.PubliclyAccessible),
-					VPCSecurityGroupRefs:         rdsSecurityGroupRefs(i.VpcSecurityGroups, opts),
-					BackupRetentionPeriod:        aws.ToInt32(i.BackupRetentionPeriod),
-					DeletionProtection:           aws.ToBool(i.DeletionProtection),
-					Tags:                         rdsTagMap(i.TagList),
-					MaxAllocatedStorage:          i.MaxAllocatedStorage,
-					PreferredBackupWindow:        aws.ToString(i.PreferredBackupWindow),
-					PreferredMaintenanceWindow:   aws.ToString(i.PreferredMaintenanceWindow),
-					MonitoringRoleARN:            aws.ToString(i.MonitoringRoleArn),
-					EnabledCloudwatchLogsExports: i.EnabledCloudwatchLogsExports,
-					Iops:                         i.Iops,
-					StorageThroughput:            i.StorageThroughput,
-				},
-			}
-			// SkipFinalSnapshot is a delete-time option that AWS does not
-			// store or return; it cannot be exported and defaults to false.
-			if i.DBSubnetGroup != nil {
-				inst.Spec.DBSubnetGroupRef = rdsGroupCRRef(aws.ToString(i.DBSubnetGroup.DBSubnetGroupName), opts)
-			}
-			for _, pg := range i.DBParameterGroups {
-				inst.Spec.DBParameterGroupRef = rdsGroupCRRef(aws.ToString(pg.DBParameterGroupName), opts)
-				break
-			}
-			if i.Endpoint != nil {
-				inst.Spec.Port = aws.ToInt32(i.Endpoint.Port)
-			}
-			if i.PerformanceInsightsEnabled != nil {
-				inst.Spec.EnablePerformanceInsights = i.PerformanceInsightsEnabled
-				inst.Spec.PerformanceInsightsKMSKeyID = aws.ToString(i.PerformanceInsightsKMSKeyId)
-				inst.Spec.PerformanceInsightsRetentionPeriod = i.PerformanceInsightsRetentionPeriod
-			}
-			if i.MonitoringInterval != nil {
-				inst.Spec.MonitoringInterval = i.MonitoringInterval
-			}
-			if i.IAMDatabaseAuthenticationEnabled != nil {
-				inst.Spec.EnableIAMDatabaseAuthentication = i.IAMDatabaseAuthenticationEnabled
-			}
-			if i.CopyTagsToSnapshot != nil {
-				inst.Spec.CopyTagsToSnapshot = i.CopyTagsToSnapshot
-			}
-			if i.AutoMinorVersionUpgrade != nil {
-				inst.Spec.AutoMinorVersionUpgrade = i.AutoMinorVersionUpgrade
+			inst, ok := dbInstanceCR(i, opts)
+			if !ok {
+				continue
 			}
 			opts.Index.Add(aws.ToString(i.DBInstanceArn), inst.Name)
-			opts.Index.Add(id, inst.Name)
+			opts.Index.Add(aws.ToString(i.DBInstanceIdentifier), inst.Name)
 			objs = append(objs, inst)
 		}
 	}
 	return objs, nil
+}
+
+// dbInstanceCR builds the DBInstance CR for one described instance. ok is
+// false when the instance is skipped: it belongs to a DB cluster the DBCluster
+// CRD does not model (Multi-AZ DB cluster, DocumentDB, Neptune).
+func dbInstanceCR(i rdstypes.DBInstance, opts *export.Options) (inst *awsv1alpha1.DBInstance, ok bool) {
+	clusterID := aws.ToString(i.DBClusterIdentifier)
+	engine := aws.ToString(i.Engine)
+	if clusterID != "" && engine != "aurora-mysql" && engine != "aurora-postgresql" {
+		return nil, false
+	}
+	id := aws.ToString(i.DBInstanceIdentifier)
+	inst = &awsv1alpha1.DBInstance{
+		ObjectMeta: export.ObjectMeta(id, opts),
+		Spec: awsv1alpha1.DBInstanceSpec{
+			DBInstanceIdentifier: id,
+			DBInstanceClass:      aws.ToString(i.DBInstanceClass),
+			Engine:               aws.ToString(i.Engine),
+			EngineVersion:        aws.ToString(i.EngineVersion),
+			MasterUsername:       aws.ToString(i.MasterUsername),
+			// SECURITY: the master password is write-only in AWS and can
+			// never be exported. The operator will need a real Secret named
+			// here (or the ref edited) before this CR is applied.
+			MasterUserPasswordRef:        rdsPlaceholderPasswordRefPtr(),
+			DBName:                       aws.ToString(i.DBName),
+			AllocatedStorage:             aws.ToInt32(i.AllocatedStorage),
+			StorageType:                  aws.ToString(i.StorageType),
+			StorageEncrypted:             aws.ToBool(i.StorageEncrypted),
+			KMSKeyID:                     aws.ToString(i.KmsKeyId),
+			MultiAZ:                      aws.ToBool(i.MultiAZ),
+			PubliclyAccessible:           aws.ToBool(i.PubliclyAccessible),
+			VPCSecurityGroupRefs:         rdsSecurityGroupRefs(i.VpcSecurityGroups, opts),
+			BackupRetentionPeriod:        aws.ToInt32(i.BackupRetentionPeriod),
+			DeletionProtection:           aws.ToBool(i.DeletionProtection),
+			Tags:                         rdsTagMap(i.TagList),
+			MaxAllocatedStorage:          i.MaxAllocatedStorage,
+			PreferredBackupWindow:        aws.ToString(i.PreferredBackupWindow),
+			PreferredMaintenanceWindow:   aws.ToString(i.PreferredMaintenanceWindow),
+			MonitoringRoleARN:            aws.ToString(i.MonitoringRoleArn),
+			EnabledCloudwatchLogsExports: i.EnabledCloudwatchLogsExports,
+			Iops:                         i.Iops,
+			StorageThroughput:            i.StorageThroughput,
+		},
+	}
+	// SkipFinalSnapshot is a delete-time option that AWS does not
+	// store or return; it cannot be exported and defaults to false.
+	if i.DBSubnetGroup != nil {
+		inst.Spec.DBSubnetGroupRef = rdsGroupCRRef(aws.ToString(i.DBSubnetGroup.DBSubnetGroupName), opts)
+	}
+	for _, pg := range i.DBParameterGroups {
+		inst.Spec.DBParameterGroupRef = rdsGroupCRRef(aws.ToString(pg.DBParameterGroupName), opts)
+		break
+	}
+	if i.Endpoint != nil {
+		inst.Spec.Port = aws.ToInt32(i.Endpoint.Port)
+	}
+	if i.PerformanceInsightsEnabled != nil {
+		inst.Spec.EnablePerformanceInsights = i.PerformanceInsightsEnabled
+		inst.Spec.PerformanceInsightsKMSKeyID = aws.ToString(i.PerformanceInsightsKMSKeyId)
+		inst.Spec.PerformanceInsightsRetentionPeriod = i.PerformanceInsightsRetentionPeriod
+	}
+	if i.MonitoringInterval != nil {
+		inst.Spec.MonitoringInterval = i.MonitoringInterval
+	}
+	if i.IAMDatabaseAuthenticationEnabled != nil {
+		inst.Spec.EnableIAMDatabaseAuthentication = i.IAMDatabaseAuthenticationEnabled
+	}
+	if i.CopyTagsToSnapshot != nil {
+		inst.Spec.CopyTagsToSnapshot = i.CopyTagsToSnapshot
+	}
+	if i.AutoMinorVersionUpgrade != nil {
+		inst.Spec.AutoMinorVersionUpgrade = i.AutoMinorVersionUpgrade
+	}
+	if clusterID != "" {
+		rdsMakeClusterMember(&inst.Spec, clusterID, opts)
+	}
+	return inst, true
+}
+
+// rdsMakeClusterMember points an Aurora member at its DBCluster CR and clears
+// the settings the cluster owns. DescribeDBInstances reports them on every
+// member, but the DBInstance CEL rules reject them when dbClusterRef is set.
+func rdsMakeClusterMember(s *awsv1alpha1.DBInstanceSpec, clusterID string, opts *export.Options) {
+	s.DBClusterRef = export.CRName(clusterID)
+	if crName, ok := opts.Index.Lookup(clusterID); ok {
+		s.DBClusterRef = crName
+	}
+	s.MasterUsername = ""
+	s.MasterUserPasswordRef = nil
+	s.AllocatedStorage = 0
+	s.MaxAllocatedStorage = nil
+	s.DBName = ""
+	s.StorageType = ""
+	s.StorageEncrypted = false
+	s.KMSKeyID = ""
+	s.Iops = nil
+	s.StorageThroughput = nil
+	s.MultiAZ = false
+	s.BackupRetentionPeriod = 0
+	s.PreferredBackupWindow = ""
+	s.VPCSecurityGroupRefs = nil
+	s.Port = 0
+	s.EngineVersion = ""
+	s.EnableIAMDatabaseAuthentication = nil
+	s.EnabledCloudwatchLogsExports = nil
+	s.CopyTagsToSnapshot = nil
+	s.DeletionProtection = false
 }
 
 func exportDBProxies(ctx context.Context, clients *awsclient.Clients, opts *export.Options) ([]client.Object, error) {
